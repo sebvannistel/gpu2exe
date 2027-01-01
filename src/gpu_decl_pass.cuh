@@ -4204,6 +4204,16 @@ static inline __device__ __noinline__ void skip_init(TokCursor& cur, TuEnv& env,
     }
 }
 
+// The value of a bit-field of type tid, which may stand in braces: {5} or {5,}
+static inline __device__ GlobalInitVal eval_bitfield_init(TokCursor& cur, TuEnv& env, uint32_t tid, int depth, const LocalTypedefTable* ltabs) {
+    const bool braces = cur.match(TK_LBRACE);
+    if (braces && cur.match(TK_RBRACE)) return GlobalInitVal{};
+    GlobalInitVal v = eval_global_scalar_init(cur, env, depth, ltabs);
+    if (braces) { cur.match(TK_COMMA); cur.match(TK_RBRACE); }
+    if (env.types[tid].kind == TY_BOOL) v.ival = (v.is_float ? v.fval != 0.0 : v.ival != 0) ? 1 : 0; // before the value is cut to its bits
+    return v;
+}
+
 static inline __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth, uint8_t target_sec, const LocalTypedefTable* ltabs) {
     if (depth > 16) { env.bad_init_tok = INIT_TOO_DEEP; return; }
     ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
@@ -4520,7 +4530,7 @@ static inline __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEn
                         }
                         cur.match(TK_ASSIGN);
                         if (bw > 0) {
-                            GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
+                            GlobalInitVal v = eval_bitfield_init(cur, env, cur_tid, depth + 1, ltabs);
                             uint64_t mask = (bw >= 64) ? ~0ULL : ((1ULL << bw) - 1ULL);
                             uint64_t bits = ((uint64_t)v.ival & mask) << bo;
                             uint32_t fsz = env.types[cur_tid].size;
@@ -4537,7 +4547,7 @@ static inline __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEn
                 if (fidx < t.members_count) {
                     const FieldRec& f = env.fields[t.members_start + fidx];
                     if (f.bit_width > 0) {
-                        GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
+                        GlobalInitVal v = eval_bitfield_init(cur, env, f.type_id, depth + 1, ltabs);
                         uint64_t mask = (f.bit_width >= 64) ? ~0ULL : ((1ULL << f.bit_width) - 1ULL);
                         uint64_t bits = ((uint64_t)v.ival & mask) << f.bit_offset;
                         uint32_t fsz = env.types[f.type_id].size;
@@ -4584,7 +4594,7 @@ static inline __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEn
         } else {
             const FieldRec& f = env.fields[t.members_start + k];
             if (f.bit_width > 0) {
-                const GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
+                const GlobalInitVal v = eval_bitfield_init(cur, env, f.type_id, depth + 1, ltabs);
                 const uint64_t bits = ((uint64_t)v.ival & ((f.bit_width >= 64) ? ~0ULL : ((1ULL << f.bit_width) - 1ULL))) << f.bit_offset;
                 for (uint32_t b = 0; b < env.types[f.type_id].size && data_off + f.offset + b < env.data_cap; b++)
                     env.data[data_off + f.offset + b] |= (uint8_t)((bits >> (b * 8)) & 0xFF);
@@ -4595,6 +4605,19 @@ static inline __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEn
         if (k + 1u == n || !more_values(cur)) break;
         cur.pos++;
     }
+}
+
+// One member of a global struct that starts at data_off. The steps that go through a large struct member by member must use
+// this and not emit_global_init, which writes a bit-field as a whole int, over the members next to it.
+static __device__ inline void emit_field_init(TokCursor& cur, TuEnv& env, uint32_t data_off, const FieldRec& f, int depth, uint8_t target_sec) {
+    if (f.bit_width == 0) {
+        emit_global_init(cur, env, data_off + f.offset, f.type_id, depth, target_sec);
+        return;
+    }
+    const GlobalInitVal v = eval_bitfield_init(cur, env, f.type_id, depth + 1, nullptr);
+    const uint64_t bits = ((uint64_t)v.ival & ((f.bit_width >= 64) ? ~0ULL : ((1ULL << f.bit_width) - 1ULL))) << f.bit_offset;
+    for (uint32_t b = 0; b < env.types[f.type_id].size && data_off + f.offset + b < env.data_cap; b++)
+        env.data[data_off + f.offset + b] |= (uint8_t)((bits >> (b * 8)) & 0xFF);
 }
 
 // Compute length of incomplete global array `int a[] = {1, 2, 3};` or `char s[] = "abc";`
@@ -6928,7 +6951,7 @@ static inline __device__ __noinline__ void run_deferred_global_init_warp(
                         }
                     }
                     ws.gs_pure_lit = 0u;
-                    emit_global_init(cur, env, ws.st_doff + f.offset, f.type_id, 1, ws.st_vsec);
+                    emit_field_init(cur, env, ws.st_doff, f, 1, ws.st_vsec);
                     ws.gs_fidx++;
                     if (!cur.match(TK_COMMA)) break;
                 }
@@ -10104,7 +10127,7 @@ static __device__ inline void run_tu_decl_pass_dev_warp(
                         }
                     }
                     ws.gs_pure_lit = 0u;
-                    emit_global_init(cur, env, ws.st_doff + f.offset, f.type_id, 1, ws.st_vsec);
+                    emit_field_init(cur, env, ws.st_doff, f, 1, ws.st_vsec);
                     ws.gs_fidx++;
                     if (!cur.match(TK_COMMA)) break;
                 }
@@ -10680,7 +10703,7 @@ static __device__ inline void run_tu_decl_pass_dev_warp(
                                                 }
                                             }
                                             ws.gs_pure_lit = 0u;
-                                            emit_global_init(cur, env, ws.st_doff + f.offset, f.type_id, 1, ws.st_vsec);
+                                            emit_field_init(cur, env, ws.st_doff, f, 1, ws.st_vsec);
                                             ws.gs_fidx++;
                                             if (!cur.match(TK_COMMA)) break;
                                         }

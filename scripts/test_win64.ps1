@@ -44,7 +44,7 @@ foreach ($a in $kinds) { foreach ($b in $kinds) {
 if ($failed) { Write-Host "$failed combination(s) failed"; exit 1 }
 Write-Host "calling convention: all combinations passed"
 if ($Headers -and -not $MsvcOnly) {
-    foreach ($t in "inline", "lookalike", "decimals", "align", "lang") {
+    foreach ($t in "inline", "lookalike", "decimals", "align", "big_struct_bitfields", "lang") {
         & (Join-Path $root "build\gpu2exe.exe") -c -idirafter $Headers "$src\$t.c" -o "$out\$t.obj"
         if ($LASTEXITCODE -ne 0) { throw "gpu2exe failed on $t.c" }
         $log = & link.exe /nologo /subsystem:console "/out:$out\$t.exe" "$out\$t.obj" libcmt.lib legacy_stdio_definitions.lib oldnames.lib 2>&1
